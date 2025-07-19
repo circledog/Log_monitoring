@@ -1,0 +1,4 @@
+---
+collections:
+  - name: ansible.posix
+    version: ">=1.5.4" # Specify a version that is known to be stable

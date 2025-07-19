@@ -1,0 +1,20 @@
+---
+# Zabbix and System Settings
+zabbix_version: '7.0'
+zabbix_repo_url: "https://repo.zabbix.com/zabbix/{{ zabbix_version }}/rhel/9/x86_64/zabbix-release-{{ zabbix_version }}-1.el9.noarch.rpm"
+php_timezone: "Asia/Taipei"
+
+# MariaDB/MySQL Database Settings
+# IMPORTANT: Change these default passwords before running the playbook!
+db_name: zabbix
+db_user: zabbix
+db_password: "dogcircle"
+db_root_password: "dogcircle"
+
+# Zabbix Server Configuration
+zabbix_server_host: "localhost" # This is correct if the DB is on the same server
+
+# Zabbix Agent Configuration
+# This will be the IP or DNS name of your Zabbix Server.
+# The agent on the server itself can use 127.0.0.1, but other agents need the real IP.
+zabbix_server_ip_for_agents: "10.110.0.47" # Replace with your Zabbix Server's actual IP

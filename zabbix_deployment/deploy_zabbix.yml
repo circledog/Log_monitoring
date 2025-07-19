@@ -1,0 +1,554 @@
+---
+- name: Deploy Zabbix Server
+  hosts: zabbix_servers
+  become: yes
+  vars_files:
+    - vars/main.yml
+
+  tasks:
+    - name: Install Zabbix repository
+      ansible.builtin.dnf:
+        name: "{{ zabbix_repo_url }}"
+        state: present
+        disable_gpg_check: yes
+
+    - name: Install Zabbix server, frontend, and agent packages
+      ansible.builtin.dnf:
+        name:
+          - mariadb-connector-c-config # Install config first to prevent conflicts
+          - mariadb-connector-c
+          - zabbix-server-mysql
+          - zabbix-web-mysql
+          - zabbix-apache-conf
+          - zabbix-sql-scripts
+          - mariadb-server
+          - glibc-langpack-en
+          - langpacks-en
+          - php
+          - php-mysqlnd
+          - php-bcmath
+          - php-gd
+          - php-xml
+          - php-ldap
+          - php-json
+        state: present
+        update_cache: yes
+
+    - name: Set system locale
+      ansible.builtin.shell: |
+        localectl set-locale LANG=en_US.UTF-8
+        source /etc/locale.conf
+
+    - name: Configure MariaDB to listen on TCP
+      ansible.builtin.copy:
+        dest: /etc/my.cnf.d/zabbix.cnf
+        content: |
+          [mysqld]
+          bind-address = 127.0.0.1
+          port = 3306
+          socket = /var/lib/mysql/mysql.sock
+          skip-networking = 0
+          max_connections = 1000
+          ssl = off
+          require_secure_transport = OFF
+          default-authentication-plugin = mysql_native_password
+          character-set-server = utf8mb4
+          collation-server = utf8mb4_general_ci
+          skip-grant-tables = 0
+          
+          [client]
+          socket = /var/lib/mysql/mysql.sock
+          default-character-set = utf8mb4
+
+          [mysql]
+          default-character-set = utf8mb4
+
+    - name: Start and enable MariaDB service
+      ansible.builtin.systemd:
+        name: mariadb
+        state: started
+        enabled: yes
+
+    - name: Pause for 15 seconds to allow MariaDB to initialize
+      ansible.builtin.pause:
+        seconds: 15
+
+    - name: Install Python MySQL client for Ansible
+      ansible.builtin.dnf:
+        name:
+          - python3-mysqlclient
+          - python3-PyMySQL # Recommended connector
+        state: present
+
+    - name: Get MariaDB version
+      ansible.builtin.command: mysql --version
+      register: mysql_version
+      changed_when: false
+
+    - name: Create temporary my.cnf with skip-grant-tables
+      ansible.builtin.copy:
+        dest: /etc/my.cnf.d/skip-grant.cnf
+        content: |
+          [mysqld]
+          skip-grant-tables
+          skip-networking
+        mode: '0644'
+      register: skip_grant_conf
+
+    - name: Restart MariaDB with skip-grant-tables
+      ansible.builtin.systemd:
+        name: mariadb
+        state: restarted
+      when: skip_grant_conf.changed
+
+    - name: Initialize root password with skip-grant-tables
+      ansible.builtin.shell: |
+        mysql -u root <<EOF
+        FLUSH PRIVILEGES;
+        ALTER USER 'root'@'localhost' IDENTIFIED BY '{{ db_root_password }}';
+        CREATE USER IF NOT EXISTS 'root'@'127.0.0.1' IDENTIFIED BY '{{ db_root_password }}';
+        GRANT ALL PRIVILEGES ON *.* TO 'root'@'localhost' WITH GRANT OPTION;
+        GRANT ALL PRIVILEGES ON *.* TO 'root'@'127.0.0.1' WITH GRANT OPTION;
+        FLUSH PRIVILEGES;
+        EOF
+      when: skip_grant_conf.changed
+
+    - name: Remove skip-grant-tables configuration
+      ansible.builtin.file:
+        path: /etc/my.cnf.d/skip-grant.cnf
+        state: absent
+      register: remove_skip_grant
+
+    - name: Restart MariaDB without skip-grant-tables
+      ansible.builtin.systemd:
+        name: mariadb
+        state: restarted
+      when: remove_skip_grant.changed
+
+    - name: Create MariaDB configuration file
+      ansible.builtin.copy:
+        dest: /root/.my.cnf
+        content: |
+          [client]
+          user=root
+          password={{ db_root_password }}
+          socket=/var/lib/mysql/mysql.sock
+        mode: '0600'
+        owner: root
+        group: root
+
+    - name: Secure MariaDB installation
+      community.mysql.mysql_query:
+        login_unix_socket: /var/lib/mysql/mysql.sock
+        config_file: /root/.my.cnf
+        query:
+          - "DELETE FROM mysql.user WHERE User='';"
+          - "DELETE FROM mysql.user WHERE User='root' AND Host NOT IN ('localhost', '127.0.0.1', '::1');"
+          - "DROP DATABASE IF EXISTS test;"
+          - "DELETE FROM mysql.db WHERE Db='test' OR Db='test_%';"
+          - "FLUSH PRIVILEGES;"
+      ignore_errors: yes
+
+    - name: Verify root access
+      community.mysql.mysql_query:
+        login_user: root
+        login_password: "{{ db_root_password }}"
+        login_unix_socket: /var/lib/mysql/mysql.sock
+        query: "SELECT VERSION();"
+      register: root_access
+      ignore_errors: yes
+
+    - name: Display root access test result
+      ansible.builtin.debug:
+        var: root_access
+
+    - name: Ensure MariaDB root user can be managed
+      community.mysql.mysql_query:
+        login_unix_socket: /var/lib/mysql/mysql.sock
+        config_file: /root/.my.cnf
+        query:
+          - "CREATE USER IF NOT EXISTS 'admin'@'localhost' IDENTIFIED BY '{{ db_root_password }}';"
+          - "CREATE USER IF NOT EXISTS 'admin'@'127.0.0.1' IDENTIFIED BY '{{ db_root_password }}';"
+          - "GRANT ALL PRIVILEGES ON *.* TO 'admin'@'localhost' WITH GRANT OPTION;"
+          - "GRANT ALL PRIVILEGES ON *.* TO 'admin'@'127.0.0.1' WITH GRANT OPTION;"
+          - "FLUSH PRIVILEGES;"
+      # This task uses the socket connection, which doesn't require a password for the initial system 'root' user.
+      # It creates a new 'admin' user with a password, who will be used for all subsequent TCP/IP operations.
+
+    - name: Create Zabbix database
+      community.mysql.mysql_db:
+        login_host: 127.0.0.1
+        login_user: admin
+        login_password: "{{ db_root_password }}"
+        name: "{{ db_name }}"
+        state: present
+
+    - name: Create Zabbix database user
+      community.mysql.mysql_query:
+        login_host: 127.0.0.1
+        login_user: admin
+        login_password: "{{ db_root_password }}"
+        query:
+          - "CREATE USER IF NOT EXISTS '{{ db_user }}'@'localhost' IDENTIFIED BY '{{ db_password }}';"
+          - "CREATE USER IF NOT EXISTS '{{ db_user }}'@'127.0.0.1' IDENTIFIED BY '{{ db_password }}';"
+          - "GRANT ALL PRIVILEGES ON {{ db_name }}.* TO '{{ db_user }}'@'localhost';"
+          - "GRANT ALL PRIVILEGES ON {{ db_name }}.* TO '{{ db_user }}'@'127.0.0.1';"
+
+    - name: Verify database user privileges
+      community.mysql.mysql_query:
+        login_host: 127.0.0.1
+        login_user: admin
+        login_password: "{{ db_root_password }}"
+        query:
+          - "GRANT ALL PRIVILEGES ON {{ db_name }}.* TO '{{ db_user }}'@'localhost';"
+          - "GRANT ALL PRIVILEGES ON {{ db_name }}.* TO '{{ db_user }}'@'127.0.0.1';"
+          - "FLUSH PRIVILEGES;"
+
+    - name: Test database connection
+      community.mysql.mysql_query:
+        login_host: 127.0.0.1
+        login_user: "{{ db_user }}"
+        login_password: "{{ db_password }}"
+        query: "SELECT VERSION();"
+      register: mysql_test_result
+      ignore_errors: yes
+
+    - name: Display database connection test result
+      ansible.builtin.debug:
+        var: mysql_test_result
+
+    - name: Set a compatible SQL mode for Zabbix import
+      community.mysql.mysql_query:
+        login_host: 127.0.0.1
+        login_user: admin
+        login_password: "{{ db_root_password }}"
+        query: "SET GLOBAL sql_mode='';"
+
+    - name: Import initial Zabbix schema and data
+      ansible.builtin.shell:
+        cmd: "zcat /usr/share/zabbix-sql-scripts/mysql/server.sql.gz | mysql -u{{ db_user }} -p'{{ db_password }}' {{ db_name }}"
+        creates: /var/lib/mysql/zabbix/users.ibd # Check if a known table exists to prevent re-importing
+
+    - name: Ensure /etc/zabbix directory exists
+      ansible.builtin.file:
+        path: /etc/zabbix
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Ensure Zabbix log directory exists
+      ansible.builtin.file:
+        path: /var/log/zabbix
+        state: directory
+        owner: zabbix
+        group: zabbix
+        mode: '0755'
+
+    - name: Ensure Zabbix PID directory exists
+      ansible.builtin.file:
+        path: /run/zabbix
+        state: directory
+        owner: zabbix
+        group: zabbix
+        mode: '0755'
+
+    - name: Create empty log file with correct permissions
+      ansible.builtin.file:
+        path: /var/log/zabbix/zabbix_server.log
+        state: touch
+        owner: zabbix
+        group: zabbix
+        mode: '0644'
+
+    - name: Check if Zabbix server config exists
+      ansible.builtin.stat:
+        path: /etc/zabbix/zabbix_server.conf
+      register: zabbix_config_stat
+
+    - name: Create default Zabbix server configuration
+      ansible.builtin.copy:
+        dest: /etc/zabbix/zabbix_server.conf
+        content: |
+          LogFile=/var/log/zabbix/zabbix_server.log
+          LogFileSize=0
+          PidFile=/run/zabbix/zabbix_server.pid
+          SocketDir=/run/zabbix
+          DBHost=127.0.0.1
+          DBPort=3306
+          DBName={{ db_name }}
+          DBUser={{ db_user }}
+          DBPassword={{ db_password }}
+          DBTLSConnect=disable
+          SNMPTrapperFile=/var/log/snmptrap/snmptrap.log
+          Timeout=4
+          AlertScriptsPath=/usr/lib/zabbix/alertscripts
+          ExternalScripts=/usr/lib/zabbix/externalscripts
+          FpingLocation=/usr/sbin/fping
+          Fping6Location=/usr/sbin/fping6
+          LogSlowQueries=3000
+          StatsAllowedIP=127.0.0.1
+        mode: '0640'
+        owner: zabbix
+        group: zabbix
+      when: not zabbix_config_stat.stat.exists
+
+    - name: Configure Zabbix server to use the database
+      ansible.builtin.lineinfile:
+        path: /etc/zabbix/zabbix_server.conf
+        regexp: "^DBPassword="
+        line: "DBPassword={{ db_password }}"
+      notify: Restart Zabbix Server
+
+    - name: Configure PHP settings for Zabbix frontend
+      ansible.builtin.blockinfile:
+        path: /etc/php-fpm.d/zabbix.conf
+        block: |
+          php_value[date.timezone] = {{ php_timezone }}
+          php_value[memory_limit] = 128M
+          php_value[post_max_size] = 16M
+          php_value[upload_max_filesize] = 2M
+          php_value[max_execution_time] = 300
+          php_value[max_input_time] = 300
+          php_value[max_input_vars] = 10000
+        marker: "; {mark} ANSIBLE MANAGED BLOCK"
+      notify: 
+        - Restart httpd
+        - Restart PHP-FPM
+
+    - name: Ensure Zabbix web configuration directory exists
+      ansible.builtin.file:
+        path: /etc/zabbix/web
+        state: directory
+        owner: apache
+        group: apache
+        mode: '0750'
+
+    - name: Create Zabbix web interface configuration file
+      ansible.builtin.copy:
+        dest: /etc/zabbix/web/zabbix.conf.php
+        content: |
+          <?php
+          // Zabbix GUI configuration file
+          global $DB, $HISTORY;
+
+          $DB['TYPE']     = 'MYSQL';
+          $DB['SERVER']   = '127.0.0.1';
+          $DB['PORT']     = '3306';
+          $DB['DATABASE'] = '{{ db_name }}';
+          $DB['USER']     = '{{ db_user }}';
+          $DB['PASSWORD'] = '{{ db_password }}';
+          $DB['SCHEMA']   = '';
+          $DB['ENCRYPTION'] = false;
+          $DB['KEY_FILE']  = '';
+          $DB['CERT_FILE'] = '';
+          $DB['CA_FILE']   = '';
+          $DB['VERIFY_HOST'] = false;
+          $DB['CIPHER_LIST'] = '';
+          $DB['DOUBLE_IEEE754'] = true;
+          
+          // Vault configuration. Used if database credentials are stored in Vault secrets manager.
+          $DB['VAULT']            = '';
+          $DB['VAULT_URL']        = '';
+          $DB['VAULT_DB_PATH']    = '';
+          $DB['VAULT_TOKEN']      = '';
+          
+          $ZBX_SERVER      = '127.0.0.1';
+          $ZBX_SERVER_PORT = '10051';
+          $ZBX_SERVER_NAME = '';
+          
+          $IMAGE_FORMAT_DEFAULT = IMAGE_FORMAT_PNG;
+        mode: '0640'
+        owner: apache
+        group: apache
+      notify:
+        - Restart httpd
+        - Restart PHP-FPM
+
+    - name: Set correct permissions for Zabbix web files
+      ansible.builtin.file:
+        path: /usr/share/zabbix
+        state: directory
+        owner: apache
+        group: apache
+        recurse: yes
+        mode: '0755'
+
+    - name: Ensure correct permissions on zabbix.conf.php
+      ansible.builtin.file:
+        path: /etc/zabbix/web/zabbix.conf.php
+        owner: apache
+        group: apache
+        mode: '0644'
+
+    - name: Verify database schema exists
+      community.mysql.mysql_query:
+        login_host: 127.0.0.1
+        login_user: "{{ db_user }}"
+        login_password: "{{ db_password }}"
+        login_db: "{{ db_name }}"
+        query: "SHOW TABLES;"
+      register: schema_check
+      ignore_errors: yes
+
+    - name: Display schema check result
+      ansible.builtin.debug:
+        var: schema_check
+
+    - name: Grant additional privileges to Zabbix database user
+      community.mysql.mysql_query:
+        login_host: 127.0.0.1
+        login_user: admin
+        login_password: "{{ db_root_password }}"
+        query:
+          - "GRANT SELECT, UPDATE, DELETE, INSERT, CREATE, DROP, ALTER, INDEX, REFERENCES ON {{ db_name }}.* TO '{{ db_user }}'@'localhost';"
+          - "GRANT SELECT, UPDATE, DELETE, INSERT, CREATE, DROP, ALTER, INDEX, REFERENCES ON {{ db_name }}.* TO '{{ db_user }}'@'127.0.0.1';"
+          - "FLUSH PRIVILEGES;"
+
+    - name: Configure Apache ServerName
+      ansible.builtin.lineinfile:
+        path: /etc/httpd/conf/httpd.conf
+        line: "ServerName localhost"
+        insertafter: "^#ServerName"
+      notify: Restart httpd
+
+    - name: Create Apache Zabbix configuration
+      ansible.builtin.blockinfile:
+        path: /etc/httpd/conf.d/zabbix.conf
+        insertafter: "ProxyTimeout 300"
+        block: |
+          <VirtualHost *:80>
+              ServerAdmin webmaster@localhost
+              DocumentRoot /usr/share/zabbix
+              
+              <Directory "/usr/share/zabbix">
+                  Options FollowSymLinks
+                  AllowOverride None
+                  Require all granted
+                  
+                  <IfModule dir_module>
+                      DirectoryIndex index.php
+                  </IfModule>
+              </Directory>
+
+              <FilesMatch \.php$>
+                  SetHandler "proxy:unix:/run/php-fpm/zabbix.sock|fcgi://localhost"
+              </FilesMatch>
+          </VirtualHost>
+      notify: Restart httpd
+
+    - name: Open firewall ports for Zabbix Server and Web UI
+      ansible.posix.firewalld:
+        port: "{{ item }}"
+        permanent: yes
+        state: enabled
+        immediate: yes
+      loop:
+        - 10051/tcp # Zabbix Server
+        - 80/tcp    # Zabbix Web UI (HTTP)
+
+    - name: Start and enable PHP-FPM service
+      ansible.builtin.systemd:
+        name: php-fpm
+        state: started
+        enabled: yes
+
+    - name: Start and enable Apache service
+      ansible.builtin.systemd:
+        name: httpd
+        state: started
+        enabled: yes
+
+    - name: Start and enable Zabbix server
+      ansible.builtin.systemd:
+        name: zabbix-server
+        state: started
+        enabled: yes
+
+  handlers:
+    - name: Restart Zabbix Server
+      ansible.builtin.systemd:
+        name: zabbix-server
+        state: restarted
+
+    - name: Restart httpd
+      ansible.builtin.systemd:
+        name: httpd
+        state: restarted
+
+    - name: Restart PHP-FPM
+      ansible.builtin.systemd:
+        name: php-fpm
+        state: restarted
+
+- name: Deploy Zabbix Agent
+  hosts: zabbix_agents
+  become: yes
+  vars_files:
+    - vars/main.yml
+
+  tasks:
+    - name: Install Zabbix repository
+      ansible.builtin.dnf:
+        name: "{{ zabbix_repo_url }}"
+        state: present
+        disable_gpg_check: yes
+
+    - name: Install Zabbix agent package
+      ansible.builtin.dnf:
+        name: zabbix-agent
+        state: present
+
+    - name: Ensure /etc/zabbix directory exists
+      ansible.builtin.file:
+        path: /etc/zabbix
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Create default Zabbix agent configuration
+      ansible.builtin.copy:
+        dest: /etc/zabbix/zabbix_agentd.conf
+        content: |
+          PidFile=/run/zabbix/zabbix_agentd.pid
+          LogFile=/var/log/zabbix/zabbix_agentd.log
+          LogFileSize=0
+          Server={{ zabbix_server_ip_for_agents }}
+          ServerActive={{ zabbix_server_ip_for_agents }}
+          Hostname={{ ansible_hostname }}
+          Include=/etc/zabbix/zabbix_agentd.d/*.conf
+          Timeout=4
+          EnableRemoteCommands=0
+          LogRemoteCommands=0
+        mode: '0644'
+        owner: root
+        group: root
+      notify: Restart Zabbix Agent
+
+    - name: Ensure Zabbix agent include directory exists
+      ansible.builtin.file:
+        path: /etc/zabbix/zabbix_agentd.d
+        state: directory
+        owner: root
+        group: root
+        mode: '0755'
+
+    - name: Open firewall port for Zabbix Agent
+      ansible.posix.firewalld:
+        port: 10050/tcp
+        permanent: yes
+        state: enabled
+        immediate: yes
+
+    - name: Start and enable Zabbix agent
+      ansible.builtin.systemd:
+        name: zabbix-agent
+        state: started
+        enabled: yes
+
+  handlers:
+    - name: Restart Zabbix Agent
+      ansible.builtin.systemd:
+        name: zabbix-agent
+        state: restarted
