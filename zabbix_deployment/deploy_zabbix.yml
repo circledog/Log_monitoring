@@ -33,6 +33,7 @@
           - php-json
         state: present
         update_cache: yes
+        disable_gpg_check: yes
 
     - name: Set system locale
       ansible.builtin.shell: |
@@ -73,12 +74,46 @@
       ansible.builtin.pause:
         seconds: 15
 
-    - name: Install Python MySQL client for Ansible
+    #- name: Install Python MySQL client for Ansible
+    #  ansible.builtin.dnf:
+    #    name:
+    #      - python3-mysqlclient
+    #      - python3-PyMySQL # Recommended connector
+    #    state: present
+
+#==============新增部分=================
+    - name: Install build dependencies for mysqlclient
       ansible.builtin.dnf:
         name:
-          - python3-mysqlclient
-          - python3-PyMySQL # Recommended connector
+          - python3-devel
+          - mariadb-connector-c-devel
+          - gcc
+          - redhat-rpm-config
         state: present
+      become: true
+
+    - name: Install PyMySQL via pip (preferred, no compilation)
+      ansible.builtin.pip:
+        name: PyMySQL
+        executable: /usr/bin/pip3
+      become: true
+
+    - name: Try installing python3-mysqlclient via dnf (likely not present)
+      ansible.builtin.dnf:
+        name: python3-mysqlclient
+        state: present
+      become: true
+      register: rpm_mysqlclient
+      failed_when: false
+      
+    - name: Fallback install mysqlclient via pip if rpm not available
+      ansible.builtin.pip:
+        name: mysqlclient
+        executable: /usr/bin/pip3
+      when: rpm_mysqlclient.failed
+      become: true
+
+#=============================
 
     - name: Get MariaDB version
       ansible.builtin.command: mysql --version
